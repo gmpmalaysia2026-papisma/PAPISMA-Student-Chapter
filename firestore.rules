@@ -1,0 +1,364 @@
+rules_version = '2';
+
+// Peraturan keselamatan PAPISMA Student Chapter.
+// Semua mata ganjaran bergerak melalui `pointTx` (lejar). Baki pada `members`
+// hanya boleh berubah bersama satu catatan lejar yang sah dalam transaksi sama.
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function doc_(col, id) { return /databases/$(db)/documents/$(col)/$(id); }
+    function data_(col, id) { return get(doc_(col, id)).data; }
+    function after_(col, id) { return getAfter(doc_(col, id)).data; }
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isStaff() { return signedIn() && exists(doc_('admins', me())); }
+    function isAdmin() { return isStaff() && data_('admins', me()).role == 'admin'; }
+    function isActive() {
+      return signedIn() && exists(doc_('members', me())) && data_('members', me()).status == 'active';
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+
+    // ---------- Peranan ----------
+    match /admins/{uid} {
+      allow get: if signedIn() && (uid == me() || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && uid != me()
+        && request.resource.data.role in ['admin', 'ajk']
+        && (!exists(doc_('adminRequests', uid)) || data_('adminRequests', uid).emailVerified == true);
+      allow delete: if isAdmin() && uid != me();
+    }
+
+    // Pendaftaran admin/AJK. Memohon tidak memberi sebarang akses; hanya admin sedia ada boleh
+    // mencipta dokumen `admins`, dan hanya untuk pemohon yang telah mengesahkan emel.
+    match /adminRequests/{uid} {
+      function validRequest(d) {
+        return str(d.name, 3, 120) && str(d.phone, 8, 20) && str(d.position, 2, 100) && str(d.reason, 5, 500)
+          && d.status == 'pending' && d.emailVerified == request.auth.token.get('email_verified', false);
+      }
+      allow get: if signedIn() && (uid == me() || isAdmin());
+      allow list, delete: if isAdmin();
+      allow create: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['name', 'phone', 'position', 'reason', 'email', 'emailVerified', 'status', 'createdAt'])
+        && validRequest(request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn() && (
+        (uid == me() && resource.data.status in ['pending', 'rejected'] && validRequest(request.resource.data)
+          && changed().hasOnly(['name', 'phone', 'position', 'reason', 'status', 'emailVerified']))
+        || (isAdmin() && uid != me() && changed().hasOnly(['status', 'rejectReason', 'reviewedAt'])));
+    }
+
+    // ---------- Ahli ----------
+    match /members/{uid} {
+      function validProfile(d) {
+        return str(d.name, 3, 120) && str(d.phone, 8, 20)
+          && d.dob is string && d.dob.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && str(d.stateOrigin, 2, 40) && str(d.address, 5, 300)
+          && str(d.campus, 2, 120) && str(d.course, 2, 120)
+          && str(d.semester, 1, 20);
+      }
+      function selfEdit() {
+        return validProfile(request.resource.data) && (
+          changed().hasOnly(['phone', 'stateOrigin', 'address', 'campus', 'course', 'semester', 'updatedAt'])
+          || (resource.data.status in ['pending', 'rejected']
+              && request.resource.data.status == 'pending'
+              && changed().hasOnly(['name', 'dob', 'status', 'phone', 'stateOrigin', 'address', 'campus',
+                                    'course', 'semester', 'updatedAt'])));
+      }
+      function pointsMove() {
+        let txId = request.resource.data.lastTx;
+        let tx = after_('pointTx', txId);
+        return changed().hasOnly(['points', 'earned', 'lastTx'])
+          && !exists(doc_('pointTx', txId))
+          && tx.uid == uid
+          && request.resource.data.points == resource.data.points + tx.amount
+          && request.resource.data.points >= 0
+          && request.resource.data.earned == resource.data.earned
+               + (tx.type in ['attendance', 'module', 'adjust'] && tx.amount > 0 ? tx.amount : 0);
+      }
+
+      allow get: if signedIn() && (uid == me() || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['name', 'email', 'phone', 'dob', 'stateOrigin', 'address',
+             'campus', 'course', 'semester', 'status', 'points', 'earned', 'consentAt', 'createdAt'])
+        && validProfile(request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.status == 'pending'
+        && request.resource.data.points == 0
+        && request.resource.data.earned == 0
+        && request.resource.data.consentAt == request.time
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn() && (
+        (uid == me() && selfEdit())
+        || ((uid == me() || isStaff()) && pointsMove())
+        || (isAdmin() && !changed().hasAny(['points', 'earned', 'lastTx', 'email', 'consentAt'])));
+      allow delete: if isAdmin();
+
+      match /inbox/{id} {
+        allow read, delete: if signedIn() && uid == me();
+        allow create: if isStaff();
+      }
+    }
+
+    match /counters/{id} { allow read, write: if isAdmin(); }
+
+    // Papan mata: nama dipaparkan hanya jika ahli sendiri memilih untuk menyertainya.
+    match /leaderboard/{uid} {
+      allow read: if signedIn();
+      allow create, update: if isActive() && uid == me()
+        && request.resource.data.keys().hasOnly(['name', 'campus', 'earned'])
+        && request.resource.data.name == data_('members', uid).name
+        && request.resource.data.campus == data_('members', uid).campus
+        && request.resource.data.earned == data_('members', uid).earned;
+      allow delete: if signedIn() && (uid == me() || isAdmin());
+    }
+
+    // ---------- Program ----------
+    match /events/{eventId} {
+      function seatMove() {
+        let regId = eventId + '_' + me();
+        let diff = request.resource.data.registeredCount - resource.data.registeredCount;
+        return changed().hasOnly(['registeredCount']) && (
+          (diff == 1 && !exists(doc_('registrations', regId)) && existsAfter(doc_('registrations', regId)))
+          || (diff == -1 && exists(doc_('registrations', regId)) && !existsAfter(doc_('registrations', regId))));
+      }
+      allow read: if resource.data.status in ['published', 'cancelled'] || isStaff();
+      allow create, delete: if isStaff();
+      allow update: if isStaff() || (signedIn() && seatMove());
+    }
+
+    // Kod kehadiran. Ahli tidak boleh membacanya; peraturan yang menyemaknya.
+    match /eventSecrets/{eventId} { allow read, write: if isStaff(); }
+
+    match /registrations/{regId} {
+      function ev(id) { return data_('events', id); }
+      function ledgerCreated(d) {
+        let txId = 'ev_' + d.eventId + '_' + d.uid;
+        return !exists(doc_('pointTx', txId)) && existsAfter(doc_('pointTx', txId));
+      }
+      allow get: if signedIn() && (resource == null || resource.data.uid == me() || isStaff());
+      allow list: if signedIn() && (resource.data.uid == me() || isStaff());
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['eventId', 'uid', 'name', 'memberNo', 'campus', 'status', 'createdAt'])
+        && request.resource.data.uid == me()
+        && regId == request.resource.data.eventId + '_' + me()
+        && request.resource.data.status == 'registered'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.name == data_('members', me()).name
+        && request.resource.data.memberNo == data_('members', me()).memberNo
+        && request.resource.data.campus == data_('members', me()).campus
+        && ev(request.resource.data.eventId).status == 'published'
+        && ev(request.resource.data.eventId).regCloseAt > request.time
+        && (ev(request.resource.data.eventId).capacity == 0
+            || ev(request.resource.data.eventId).registeredCount < ev(request.resource.data.eventId).capacity)
+        && after_('events', request.resource.data.eventId).registeredCount
+             == ev(request.resource.data.eventId).registeredCount + 1;
+      // Daftar hadir: sendiri dengan kod yang betul dalam tempoh program, atau oleh AJK.
+      allow update: if signedIn()
+        && resource.data.status == 'registered'
+        && request.resource.data.status == 'attended'
+        && request.resource.data.attendedAt == request.time
+        && changed().hasOnly(['status', 'attendedAt', 'method', 'code'])
+        && ledgerCreated(resource.data)
+        && (isStaff() || (resource.data.uid == me()
+            && request.resource.data.method == 'code'
+            && request.resource.data.code == data_('eventSecrets', resource.data.eventId).code
+            && request.time > ev(resource.data.eventId).startAt - duration.value(1, 'h')
+            && request.time < ev(resource.data.eventId).endAt + duration.value(3, 'h')));
+      allow delete: if signedIn() && resource.data.status == 'registered'
+        && resource.data.uid == me()
+        && after_('events', resource.data.eventId).registeredCount
+             == ev(resource.data.eventId).registeredCount - 1;
+    }
+
+    match /feedback/{id} {
+      allow read: if isStaff();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['eventId', 'uid', 'rating', 'comment', 'createdAt'])
+        && request.resource.data.uid == me()
+        && id == request.resource.data.eventId + '_' + me()
+        && data_('registrations', id).status == 'attended'
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && str(request.resource.data.comment, 0, 1000)
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // Markah kuiz e-modul. Jawapan disemak dalam pelayar, jadi mata dihadkan sekali bagi setiap modul (lihat `pointTx`).
+    match /moduleProgress/{id} {
+      allow read: if signedIn() && resource.data.uid == me();
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'moduleId', 'best', 'total', 'awarded', 'updatedAt'])
+        && request.resource.data.uid == me()
+        && str(request.resource.data.moduleId, 1, 60)
+        && id == me() + '_' + request.resource.data.moduleId
+        && request.resource.data.total is int && request.resource.data.total > 0 && request.resource.data.total <= 50
+        && request.resource.data.best is int
+        && request.resource.data.best >= 0 && request.resource.data.best <= request.resource.data.total;
+    }
+
+    // Tuntutan mata e-modul luar dengan bukti sijil, disemak oleh admin.
+    match /moduleClaims/{id} {
+      function validClaim(d) {
+        return d.keys().hasOnly(['uid', 'name', 'memberNo', 'moduleId', 'moduleTitle', 'points', 'proof', 'status', 'createdAt'])
+          && d.uid == me() && str(d.moduleId, 1, 60) && id == me() + '_' + d.moduleId
+          && d.name == data_('members', me()).name && d.memberNo == data_('members', me()).memberNo
+          && str(d.moduleTitle, 1, 300) && d.points is int && d.points > 0 && d.points <= 1000
+          && str(d.proof, 10, 700000) && d.proof.matches('^data:image/jpeg;base64,.*')
+          && d.status == 'pending' && d.createdAt == request.time;
+      }
+      allow read: if signedIn() && (resource == null || resource.data.uid == me() || isAdmin());
+      allow create: if isActive() && validClaim(request.resource.data);
+      allow update: if (isActive() && resource.data.uid == me() && resource.data.status == 'rejected' && validClaim(request.resource.data))
+        || (isAdmin() && resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected']
+            && changed().hasOnly(['status', 'reason', 'points', 'proof', 'reviewedAt']));
+      allow delete: if isAdmin();
+    }
+
+    // ---------- E-sijil ----------
+    // `get` terbuka supaya sesiapa yang memegang pautan/QR boleh mengesahkan sijil.
+    match /certificates/{certId} {
+      allow get: if true;
+      allow list: if signedIn() && (resource.data.uid == me() || isStaff());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'eventId', 'name', 'eventTitle', 'eventDate', 'venue',
+             'certText', 'emailed', 'issuedAt'])
+        && certId == request.resource.data.eventId + '_' + request.resource.data.uid
+        && request.resource.data.uid == me()
+        && data_('registrations', certId).status == 'attended'
+        && request.resource.data.name == data_('registrations', certId).name
+        && data_('events', request.resource.data.eventId).certEnabled == true
+        && data_('events', request.resource.data.eventId).endAt < request.time
+        && request.resource.data.eventTitle == data_('events', request.resource.data.eventId).title
+        && request.resource.data.eventDate == data_('events', request.resource.data.eventId).startAt
+        && request.resource.data.venue == data_('events', request.resource.data.eventId).venue
+        && request.resource.data.certText == data_('events', request.resource.data.eventId).certText
+        && request.resource.data.emailed == false
+        && request.resource.data.issuedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Mata & ganjaran ----------
+    match /pointTx/{txId} {
+      function d() { return request.resource.data; }
+      function movesBalance() { return after_('members', d().uid).lastTx == txId; }
+      function attendance() {
+        let regId = d().eventId + '_' + d().uid;
+        return d().type == 'attendance' && txId == 'ev_' + regId
+          && (d().uid == me() || isStaff())
+          && data_('registrations', regId).status == 'registered'
+          && after_('registrations', regId).status == 'attended'
+          && d().amount == data_('events', d().eventId).points;
+      }
+      // Mata bagi modul yang disunting datang daripada `modules`; modul asal bernilai 10.
+      function modulePoints(id) {
+        return exists(doc_('modules', id))
+          ? (data_('modules', id).hidden == true ? 0 : data_('modules', id).points)
+          : (id in ['sc1-m1', 'sc1-m2', 'sc1-m3', 'sc1-m3i', 'sc1-m3ii', 'sc1-m5', 'sc1-m6', 'sc2-f2m1', 'sc2-f2m2', 'sc2-f2m3', 'sc2-f2m4', 'sc2-f2m5', 'solat-pesakit', 'puasa-rawatan', 'etika-maqasid', 'cpr', 'saringan-ncd', 'kesihatan-mulut', 'gigi-sistemik'] ? 10 : 0);
+      }
+      function module() {
+        return d().type == 'module' && txId == 'md_' + me() + '_' + d().moduleId
+          && d().uid == me() && isActive()
+          && after_('moduleProgress', me() + '_' + d().moduleId).best * 10 >= after_('moduleProgress', me() + '_' + d().moduleId).total * 8
+          && d().amount > 0 && d().amount == modulePoints(d().moduleId);
+      }
+      function redeem() {
+        return d().type == 'redeem' && txId == 'rd_' + d().redemptionId
+          && d().uid == me() && isActive()
+          && !exists(doc_('redemptions', d().redemptionId))
+          && after_('redemptions', d().redemptionId).uid == me()
+          && d().amount == -1 * after_('redemptions', d().redemptionId).cost;
+      }
+      function refund() {
+        return d().type == 'refund' && txId == 'rf_' + d().redemptionId && isStaff()
+          && data_('redemptions', d().redemptionId).status in ['pending', 'ready']
+          && after_('redemptions', d().redemptionId).status == 'cancelled'
+          && d().uid == data_('redemptions', d().redemptionId).uid
+          && d().amount == data_('redemptions', d().redemptionId).cost;
+      }
+      function adjust() {
+        return d().type == 'adjust' && isAdmin() && d().amount is int && d().by == me() && str(d().note, 3, 200);
+      }
+      allow read: if signedIn() && (resource.data.uid == me() || isStaff());
+      allow create: if signedIn() && d().createdAt == request.time && movesBalance()
+        && (attendance() || module() || redeem() || refund() || adjust());
+    }
+
+    match /rewards/{rewardId} {
+      function stockMove() {
+        let rid = request.resource.data.lastRedemption;
+        return changed().hasOnly(['stock', 'lastRedemption'])
+          && request.resource.data.stock == resource.data.stock - 1
+          && request.resource.data.stock >= 0
+          && !exists(doc_('redemptions', rid))
+          && after_('redemptions', rid).rewardId == rewardId;
+      }
+      allow read: if true;
+      allow create, delete: if isStaff();
+      allow update: if isStaff() || (isActive() && stockMove());
+    }
+
+    match /redemptions/{id} {
+      allow read: if signedIn() && (resource.data.uid == me() || isStaff());
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'memberNo', 'rewardId', 'rewardTitle', 'cost',
+             'status', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.name == data_('members', me()).name
+        && request.resource.data.memberNo == data_('members', me()).memberNo
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && data_('rewards', request.resource.data.rewardId).active == true
+        && request.resource.data.rewardTitle == data_('rewards', request.resource.data.rewardId).title
+        && request.resource.data.cost == data_('rewards', request.resource.data.rewardId).cost
+        && after_('rewards', request.resource.data.rewardId).lastRedemption == id
+        && existsAfter(doc_('pointTx', 'rd_' + id));
+      allow update: if isStaff() && changed().hasOnly(['status', 'updatedAt'])
+        && resource.data.status in ['pending', 'ready']
+        && (request.resource.data.status in ['ready', 'collected']
+            || (request.resource.data.status == 'cancelled' && existsAfter(doc_('pointTx', 'rf_' + id))));
+    }
+
+    // ---------- Kandungan awam ----------
+    match /announcements/{id} { allow read: if true; allow write: if isStaff(); }
+    match /notifications/{id} { allow read: if true; allow write: if isStaff(); }
+    match /modules/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /emodules/{id} { allow read: if true; allow write: if isStaff(); }
+    match /committee/{id} { allow read: if true; allow write: if isStaff(); }
+    match /settings/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /resources/{id} {
+      allow read: if resource.data.membersOnly == false || isActive() || isStaff();
+      allow write: if isStaff();
+    }
+    match /images/{id} {
+      allow get: if true;
+      allow create, update: if isStaff() && str(request.resource.data.data, 10, 700000)
+        && request.resource.data.data.matches('^data:image/(jpeg|png|webp);base64,.*');
+      allow delete: if isStaff();
+    }
+
+    // ---------- Peti cadangan ----------
+    match /messages/{id} {
+      allow read, delete: if isStaff();
+      allow update: if isStaff() && changed().hasOnly(['status']);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'subject', 'body', 'status', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.email == request.auth.token.email
+        && str(request.resource.data.name, 1, 120)
+        && str(request.resource.data.subject, 3, 150) && str(request.resource.data.body, 5, 3000)
+        && request.resource.data.status == 'new' && request.resource.data.createdAt == request.time;
+    }
+
+    // ---------- Peranti & giliran untuk Apps Script ----------
+    match /devices/{fid} {
+      allow create, update: if signedIn() && request.resource.data.uid == me()
+        && request.resource.data.keys().hasOnly(['uid', 'updatedAt']);
+      allow get, delete: if signedIn() && (resource == null || resource.data.uid == me());
+    }
+    match /pushQueue/{id} { allow create: if isStaff(); }
+    match /mailQueue/{id} { allow create: if isAdmin(); }
+  }
+}

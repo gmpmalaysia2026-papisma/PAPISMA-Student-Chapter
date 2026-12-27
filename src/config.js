@@ -13,7 +13,7 @@ export const firebaseConfig = {
 }
 
 // Firebase Console > Project settings > Cloud Messaging > Web Push certificates
-export const vapidKey = ''
+export const vapidKey = 'BFiG_Pg_EhAQPU0nB6vxSwRahwEmm6K9MaX2JLwFEjXKplQacqrKvSxgiuLSX8ZA9i2KLFtIHKP0tGWXdo3LHGE'
 
 // URL web app Apps Script (berakhir dengan /exec). Tanpanya notifikasi masih
 // dihantar, tetapi menunggu pencetus lima minit.

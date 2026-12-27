@@ -4,11 +4,12 @@
 // JANGAN letak kunci akaun perkhidmatan (service account) di sini.
 
 export const firebaseConfig = {
-  apiKey: 'ISI_API_KEY',
-  authDomain: 'ISI_PROJECT_ID.firebaseapp.com',
-  projectId: 'ISI_PROJECT_ID',
-  messagingSenderId: 'ISI_SENDER_ID',
-  appId: 'ISI_APP_ID',
+  apiKey: "AIzaSyCGATLjANhSK0tSF2vndO3smsJqp5XlFaQ",
+  authDomain: "papisma-student-chapter.firebaseapp.com",
+  projectId: "papisma-student-chapter",
+  storageBucket: "papisma-student-chapter.firebasestorage.app",
+  messagingSenderId: "335371878649",
+  appId: "1:335371878649:web:3cc229bb0348f5e5fe2228"
 }
 
 // Firebase Console > Project settings > Cloud Messaging > Web Push certificates

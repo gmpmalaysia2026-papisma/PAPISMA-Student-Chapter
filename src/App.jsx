@@ -8,6 +8,7 @@ import { safeUrl, toDate } from './lib/format'
 import { useSession } from './lib/session'
 import { useSite } from './lib/site'
 import { EditBar, Logo, T } from './components/Editable'
+import PushPrompt from './components/PushPrompt'
 import { Empty, Guard, Icon, Spin } from './components/ui'
 import Home from './pages/Home'
 import { Calendar, EventPage, Events } from './pages/Events'
@@ -69,6 +70,7 @@ function Shell() {
       </div></header>
       <EditBar />
       <main className="wrap">
+        {user && <PushPrompt key={user.uid} />}
         <Suspense fallback={<Spin />}>
           <Routes>
             <Route path="/" element={<Home />} />
